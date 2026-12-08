@@ -270,3 +270,11 @@ def test_a_roborock_read_is_pushed_to_live_when_it_completes(tmp_path, monkeypat
     run(sextant._robot_cycle(hass, st.get_layout(hass)))
     run(tasks.pop())
     assert sent == [sextant.SIGNAL_BPS_UPDATE]
+def test_the_trail_goes_out_as_svg_path_data(tmp_path):
+    # A dashboard that can only draw a CSS <path> (ha-floorplan) gets the whole
+    # trail in metres; the card applies the metres -> SVG matrix itself.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    sextant._record_robot_path(hass, "vacuum.rocky",
+                               [(1000.0, 1000.0), (1100.0, 1000.0), None, (2000.0, 2000.0)], 1000.0)
+    trail = sextant._robot_state["vacuum.rocky"]["trail_d"]
+    assert trail == "M 1.00 1.00 L 1.10 1.00 M 2.00 2.00"

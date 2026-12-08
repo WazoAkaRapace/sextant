@@ -4664,7 +4664,11 @@ _robot_tick_busy = []   # the running robot pass's task, if any: a slow one is n
 
 def _new_robot_state():
     return {"inflight": False, "last_poll": 0.0, "map": None, "at": None, "fails": 0,
-            "reads_ok": 0, "reads_failed": 0, "last_error": None}
+            "reads_ok": 0, "reads_failed": 0, "last_error": None,
+            # How much of the robot's reported path has been drawn already, and
+            # when: the path is the whole task so far, so a poll that reads it
+            # again only draws what is new (see _record_robot_path).
+            "path_n": 0, "path_at": None}
 
 
 # --- mmWave radars (radars.py) ---------------------------------------------------
@@ -5263,6 +5267,120 @@ async def _ecovacs_robot_poll(hass, vac, map_id, rotation, epoch=0):
             _LOGGER.debug("Ecovacs robot %s: read not published: %s", vac, e)
     finally:
         rs["inflight"] = False
+def _robot_map_path(hass, at_xy):
+    """The trail the Roborock integration has already parsed, in map units.
+
+    The map the position read has just refreshed carries the whole path drawn
+    since the task began, so this costs no extra request: the coordinator that
+    answered is the one whose robot stands where the read said it was. The
+    library keeps that trail as ``map_data.path.path``, a list of subpaths, so
+    the answer is a flat list of (x, y) with a None wherever the robot was not
+    drawing (a new segment): the caller breaks the line there instead of
+    joining two passes with a straight line. Returns that list or None.
+    """
+    best = None
+    try:
+        for entry in hass.config_entries.async_entries("roborock"):
+            runtime = entry.runtime_data
+            coordinators = (runtime.values() if hasattr(runtime, "values")
+                            else list(getattr(runtime, "_coordinators", {}).values()))
+            for coordinator in coordinators:
+                map_data = getattr(getattr(getattr(coordinator, "properties_api", None), "map_content", None), "map_data", None)
+                trail = getattr(map_data, "path", None)
+                robot = getattr(map_data, "vacuum_position", None)
+                if trail is None or robot is None:
+                    continue
+                distance = abs(robot.x - at_xy[0]) + abs(robot.y - at_xy[1])
+                if best is None or distance < best[0]:
+                    best = (distance, trail)
+    except Exception as e:  # noqa: BLE001 - a trail is optional; placing is not
+        _LOGGER.debug("Robot trail not read: %s", e)
+        return None
+    if best is None or best[0] > 5000:      # another robot's map, or a stale one
+        return None
+    points = []
+    for subpath in getattr(best[1], "path", None) or []:
+        if points:
+            points.append(None)             # the line breaks between two subpaths
+        for point in subpath:
+            x, y = getattr(point, "x", None), getattr(point, "y", None)
+            if x is not None and y is not None:
+                points.append((float(x), float(y)))
+    return points or None
+
+
+def _record_robot_path(hass, vac, path, at):
+    """Draw the robot's real trail on the plan, from the path it reports.
+
+    The path is the whole task so far, so only the points after the last one
+    drawn are recorded: polling twice does not draw it twice, and a new task
+    (a shorter path) starts over. The fresh points are spread over the time
+    since the previous read - that is when they were drawn - so the scrubber
+    can still walk the trail.
+    """
+    rs = _robot_state.setdefault(vac, _new_robot_state())
+    if not path:
+        return
+    layout = get_layout(hass) or {}
+    cfg = (layout.get("robots") or {}).get(vac) or {}
+    transform = (cfg.get("fit") or {}).get("transform")
+    floor = cfg.get("floor")
+    scale = next((f.get("scale") for f in layout.get("floor", []) if f.get("name") == floor), None)
+    if not transform or not floor or not isinstance(scale, (int, float)) or scale <= 0:
+        return
+    start = rs.get("path_n", 0)
+    if len(path) < start:                   # a new task: the map started a fresh path
+        start = 0
+    fresh = path[start:]
+    if not fresh:
+        return
+    # A busy robot draws thousands of points per task; the ring is shared with
+    # every other thing's trail, so keep the shape and drop the rest. Sampling
+    # evenly keeps the corners (a stride of 2 halves the zigzag's points
+    # without straightening it). The breaks are kept whatever the stride.
+    real = sum(1 for item in fresh if item is not None)
+    stride = max(1, real // 400)
+    thinned, seen = [], 0
+    for item in fresh:
+        if item is None:
+            thinned.append(None)
+            continue
+        if seen % stride == 0:
+            thinned.append(item)
+        seen += 1
+    fresh = thinned
+    since = rs.get("path_at") or (at - 1.0)
+    span = max(at - since, 0.0)
+    history = get_position_history(hass)
+    thing = robot_thing(vac)
+    drawn, total = 0, max(1, sum(1 for item in fresh if item is not None))
+    for item in fresh:
+        if item is None:
+            history.mark_gap(thing)
+            continue
+        map_x, map_y = item
+        x, y = robots_mod.apply(transform, (map_x, map_y))
+        drawn += 1
+        try:
+            history.record_path(thing, since + span * drawn / total,
+                                x / scale, y / scale, floor, scale)
+        except Exception as e:  # noqa: BLE001 - the trail must never break placing
+            _LOGGER.debug("Robot %s: trail point not recorded: %s", vac, e)
+            return
+    rs["path_n"], rs["path_at"] = len(path), at
+    # The dashboard's floorplan (ha-floorplan) can only draw a CSS <path>, so
+    # the whole trail goes out as path data in metres and the card applies the
+    # metres -> SVG matrix itself. A break starts a new subpath: two passes are
+    # never joined by a straight line.
+    parts, started = [], False
+    for item in path:
+        if item is None:
+            started = False
+            continue
+        x, y = robots_mod.apply(transform, item)
+        parts.append(("M" if not started else "L") + f" {x / scale:.2f} {y / scale:.2f}")
+        started = True
+    rs["trail_d"] = " ".join(parts)
 
 
 async def _robot_poll(hass, vac):
@@ -5278,6 +5396,11 @@ async def _robot_poll(hass, vac):
         if isinstance(pos, dict) and isinstance(pos.get("x"), (int, float)) and isinstance(pos.get("y"), (int, float)):
             rs["map"], rs["at"], rs["fails"] = (float(pos["x"]), float(pos["y"])), time.time(), 0
             rs["reads_ok"] = rs.get("reads_ok", 0) + 1
+            # The same map carries the path drawn since the task began: draw it
+            # too, so the plan shows the robot's real trail and not only the
+            # spot it was asked about.
+            _record_robot_path(hass, vac, _robot_map_path(hass, rs["map"]), rs["at"])
+
             # Published now, not on the next timer pass: a short position_timeout could have expired it by then.
             layout = get_layout(hass)
             cfg = _robots(layout).get(vac)
@@ -5352,7 +5475,10 @@ async def _publish_robot(hass, layout, vac, cfg, map_xy, at, state):
     update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_nearest_room", nearest, dict(here))
     update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_floor", floor, dict(here))
     update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_spot", sub_zone, {"room": parent_zone, **here})
-    update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_location", loc_state, {**loc_attrs, **here, "vacuum_state": state})
+    update_sextant_sensor_state(hass, f"sensor.{thing}_sextant_location", loc_state,
+                                {**loc_attrs, **here, "vacuum_state": state,
+                                 # the robot's real trail, for a dashboard that can draw a <path>
+                                 "trail_d": (_robot_state.get(vac) or {}).get("trail_d")})
 
 
 # thing -> {"floor", "x", "y", "since", "away"}: where an owned thing has
