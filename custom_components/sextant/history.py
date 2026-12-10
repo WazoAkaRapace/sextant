@@ -395,6 +395,17 @@ class PositionHistory:
         for track in self.tracks.values():
             track.evict(self.cfg["max_age"], self.cfg["max_points"], now)
 
+    def last_ts(self, ent):
+        """When this thing's newest kept point was recorded, or None.
+
+        A trail is stamped over the time since the previous read; a fix kept
+        later than that (a placement publish, a restore) is where the next
+        batch has to start, or the append would step back through it and the
+        clock-order guard would answer by clearing the track.
+        """
+        track = self.tracks.get(ent)
+        return track.last_kept[0] if track is not None and track.last_kept else None
+
     def mark_gap(self, ent):
         """The next point for this thing starts a new polyline.
 

@@ -278,3 +278,87 @@ def test_the_trail_goes_out_as_svg_path_data(tmp_path):
                                [(1000.0, 1000.0), (1100.0, 1000.0), None, (2000.0, 2000.0)], 1000.0)
     trail = sextant._robot_state["vacuum.rocky"]["trail_d"]
     assert trail == "M 1.00 1.00 L 1.10 1.00 M 2.00 2.00"
+
+
+# --- the trail: what the map drew, as history and as path data -------------------
+
+def _trail_of(hass, vac="vacuum.rocky"):
+    return sextant._robot_state[vac]["trail_d"]
+
+
+def test_a_restarted_path_starts_a_new_line(tmp_path):
+    # A new task reports a SHORTER path. Joining its first point to the last
+    # one of the task before would draw a pass the robot never made - trail_d
+    # (rebuilt from the whole path) starts a new subpath, and the history has
+    # to break there too.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    h = sextant.get_position_history(hass)
+    thing = sextant.robot_thing("vacuum.rocky")
+    sextant._record_robot_path(hass, "vacuum.rocky",
+                               [(1000.0, 1000.0), (2000.0, 1000.0), (3000.0, 1000.0)], 1000.0)
+    sextant._record_robot_path(hass, "vacuum.rocky", [(100.0, 100.0), (200.0, 100.0)], 1010.0)
+    assert list(h.tracks[thing].gap) == [1, 0, 0, 2, 0], "the new task's first point must break the line"
+    assert _trail_of(hass) == "M 0.10 0.10 L 0.20 0.10", "and the path data starts a new subpath"
+
+
+def test_a_read_that_brings_no_points_does_not_send_the_trail_back_in_time(tmp_path):
+    # A poll that finds nothing new must still move the watermark: the next
+    # batch is stamped over the time since the PREVIOUS read, and a fix that
+    # landed in between would then be later than the first fresh point - which
+    # the clock-order guard answers by clearing the whole track.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    h = sextant.get_position_history(hass)
+    thing = sextant.robot_thing("vacuum.rocky")
+    first = [(1000.0, 1000.0), (1100.0, 1000.0)]
+    sextant._record_robot_path(hass, "vacuum.rocky", first, 1000.0)
+    sextant._record_robot_path(hass, "vacuum.rocky", first, 1030.0)          # nothing new
+    h.record_path(thing, 1040.0, 5.0, 5.0, "G", 100.0)                      # the fix of that read
+    kept = len(h.tracks[thing].t)
+    sextant._record_robot_path(hass, "vacuum.rocky",
+                               first + [(1200.0, 1000.0), (1300.0, 1000.0),
+                                        (1400.0, 1000.0), (1500.0, 1000.0)], 1060.0)
+    assert len(h.tracks[thing].t) == kept + 4, "a backdated point wiped the track"
+    assert min(list(h.tracks[thing].t)[-4:]) >= 1040.0
+
+
+def test_the_trail_is_redrawn_when_the_alignment_moves(tmp_path):
+    # A realignment moves every point; an unchanged path would otherwise keep
+    # publishing the string built from the old transform.
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    path = [(1000.0, 1000.0), (1100.0, 1000.0)]
+    sextant._record_robot_path(hass, "vacuum.rocky", path, 1000.0)
+    assert _trail_of(hass) == "M 1.00 1.00 L 1.10 1.00"
+    layout = st.get_layout(hass)
+    layout["robots"]["vacuum.rocky"]["fit"]["transform"]["tx"] = 500.0
+    run(st.save_layout(hass, layout))
+    sextant._record_robot_path(hass, "vacuum.rocky", path, 1010.0)          # same path, realigned
+    assert _trail_of(hass) == "M 6.00 1.00 L 6.10 1.00", "the trail kept the old alignment"
+
+
+def _trail_map(points, position):
+    subpath = [types.SimpleNamespace(x=px, y=py) for px, py in points]
+    return types.SimpleNamespace(path=types.SimpleNamespace(path=[subpath]),
+                                 vacuum_position=types.SimpleNamespace(x=position[0], y=position[1]))
+
+
+def _trail_coordinator(duid, map_data):
+    return types.SimpleNamespace(duid=duid, properties_api=types.SimpleNamespace(
+        map_content=types.SimpleNamespace(map_data=map_data)))
+
+
+def test_the_trail_comes_from_the_vacuum_s_own_map(tmp_path):
+    # Two robots on one account report coordinates in their own map, so equal
+    # coordinates do not tell them apart: the entity's device (registered with
+    # the robot's DUID) names the map this read came from.
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    hass, _calls, _tasks = _hass_with_robot(tmp_path, "cleaning", position=(1000.0, 1000.0))
+    mine = _trail_coordinator("DUID-A", _trail_map([(1000.0, 1000.0)], (1000.0, 1050.0)))
+    other = _trail_coordinator("DUID-B", _trail_map([(1.0, 1.0)] * 9, (1000.0, 1000.0)))
+    hass.config_entries = types.SimpleNamespace(async_entries=lambda domain: (
+        [types.SimpleNamespace(runtime_data={"a": mine, "b": other})] if domain == "roborock" else []))
+    assert sextant._robot_map_path(hass, "vacuum.rocky", (1000.0, 1000.0)) == [(1.0, 1.0)] * 9, \
+        "without an entity in the registry the nearest map wins, as before"
+    er.async_get(hass).add("vacuum.rocky", platform="roborock", device_id="dev-a")
+    dr.async_get(hass).add({("roborock", "DUID-A")}, device_id="dev-a")
+    assert sextant._robot_map_path(hass, "vacuum.rocky", (1000.0, 1000.0)) == [(1000.0, 1000.0)], \
+        "this vacuum's own map must win over a nearer one"

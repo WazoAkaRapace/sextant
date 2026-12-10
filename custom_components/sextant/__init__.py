@@ -4667,8 +4667,9 @@ def _new_robot_state():
             "reads_ok": 0, "reads_failed": 0, "last_error": None,
             # How much of the robot's reported path has been drawn already, and
             # when: the path is the whole task so far, so a poll that reads it
-            # again only draws what is new (see _record_robot_path).
-            "path_n": 0, "path_at": None}
+            # again only draws what is new (see _record_robot_path). trail_frame
+            # is the frame trail_d was built in, so a realignment can redraw it.
+            "path_n": 0, "path_at": None, "trail_frame": None}
 
 
 # --- mmWave radars (radars.py) ---------------------------------------------------
@@ -5267,17 +5268,40 @@ async def _ecovacs_robot_poll(hass, vac, map_id, rotation, epoch=0):
             _LOGGER.debug("Ecovacs robot %s: read not published: %s", vac, e)
     finally:
         rs["inflight"] = False
-def _robot_map_path(hass, at_xy):
+def _robot_trail_duid(hass, vac):
+    """The roborock DUID behind this vacuum entity, when the registries can say.
+
+    The position read names an entity, not a map: two robots on one account
+    report coordinates in their OWN map, so equal coordinates do not tell the
+    two apart. The integration registers each robot's device with its DUID as
+    the identifier, so the entity's device is what names the map this read
+    came from. None when nothing can be resolved (no registries, a renamed or
+    re-created entity), and the caller then falls back to the position.
+    """
+    try:
+        from homeassistant.helpers import device_registry as dr  # noqa: PLC0415
+        row = er.async_get(hass).async_get(vac)
+        device_id = getattr(row, "device_id", None) if row is not None else None
+        device = dr.async_get(hass).async_get(device_id) if device_id else None
+        for domain, identifier in getattr(device, "identifiers", None) or ():
+            if domain == "roborock" and identifier and not str(identifier).endswith("_dock"):
+                return identifier
+    except Exception as e:  # noqa: BLE001 - a trail is optional; placing is not
+        _LOGGER.debug("Robot %s: device not resolved, trail matched by position: %s", vac, e)
+    return None
+
+
+def _robot_map_path(hass, vac, at_xy):
     """The trail the Roborock integration has already parsed, in map units.
 
     The map the position read has just refreshed carries the whole path drawn
-    since the task began, so this costs no extra request: the coordinator that
-    answered is the one whose robot stands where the read said it was. The
-    library keeps that trail as ``map_data.path.path``, a list of subpaths, so
-    the answer is a flat list of (x, y) with a None wherever the robot was not
-    drawing (a new segment): the caller breaks the line there instead of
-    joining two passes with a straight line. Returns that list or None.
+    since the task began, so this costs no extra request. The library keeps
+    that trail as ``map_data.path.path``, a list of subpaths, so the answer is
+    a flat list of (x, y) with a None wherever the robot was not drawing (a
+    new segment): the caller breaks the line there instead of joining two
+    passes with a straight line. Returns that list or None.
     """
+    duid = _robot_trail_duid(hass, vac)
     best = None
     try:
         for entry in hass.config_entries.async_entries("roborock"):
@@ -5290,13 +5314,16 @@ def _robot_map_path(hass, at_xy):
                 robot = getattr(map_data, "vacuum_position", None)
                 if trail is None or robot is None:
                     continue
-                distance = abs(robot.x - at_xy[0]) + abs(robot.y - at_xy[1])
-                if best is None or distance < best[0]:
-                    best = (distance, trail)
+                # This vacuum's own map always wins; the distance only breaks
+                # ties between robots nothing could name, and guards a stale read.
+                own = 0 if duid is not None and getattr(coordinator, "duid", None) == duid else 1
+                score = (own, abs(robot.x - at_xy[0]) + abs(robot.y - at_xy[1]))
+                if best is None or score < best[0]:
+                    best = (score, trail)
     except Exception as e:  # noqa: BLE001 - a trail is optional; placing is not
         _LOGGER.debug("Robot trail not read: %s", e)
         return None
-    if best is None or best[0] > 5000:      # another robot's map, or a stale one
+    if best is None or best[0][1] > 5000:   # another robot's map, or a stale one
         return None
     points = []
     for subpath in getattr(best[1], "path", None) or []:
@@ -5307,6 +5334,18 @@ def _robot_map_path(hass, at_xy):
             if x is not None and y is not None:
                 points.append((float(x), float(y)))
     return points or None
+
+
+def _trail_frame(transform, floor, scale):
+    """What trail_d depends on, as a value rather than a reference.
+
+    The layout dict is mutated in place when a fit is re-run, so a stored
+    reference to its transform would follow the change and look unchanged: the
+    string would keep the old alignment. Snapshot the numbers apply() reads.
+    """
+    return (float(transform.get("scale") or 0.0), float(transform.get("theta") or 0.0),
+            bool(transform.get("reflect")), float(transform.get("tx") or 0.0),
+            float(transform.get("ty") or 0.0), floor, float(scale))
 
 
 def _record_robot_path(hass, vac, path, at):
@@ -5328,50 +5367,73 @@ def _record_robot_path(hass, vac, path, at):
     scale = next((f.get("scale") for f in layout.get("floor", []) if f.get("name") == floor), None)
     if not transform or not floor or not isinstance(scale, (int, float)) or scale <= 0:
         return
+    frame = _trail_frame(transform, floor, scale)
     start = rs.get("path_n", 0)
-    if len(path) < start:                   # a new task: the map started a fresh path
+    restarted = len(path) < start          # a new task: the map started a fresh path
+    if restarted:
         start = 0
     fresh = path[start:]
-    if not fresh:
-        return
-    # A busy robot draws thousands of points per task; the ring is shared with
-    # every other thing's trail, so keep the shape and drop the rest. Sampling
-    # evenly keeps the corners (a stride of 2 halves the zigzag's points
-    # without straightening it). The breaks are kept whatever the stride.
-    real = sum(1 for item in fresh if item is not None)
-    stride = max(1, real // 400)
-    thinned, seen = [], 0
-    for item in fresh:
-        if item is None:
-            thinned.append(None)
-            continue
-        if seen % stride == 0:
-            thinned.append(item)
-        seen += 1
-    fresh = thinned
+    # The watermark follows EVERY read, not only the ones that brought new
+    # points: a batch is drawn over the time since the previous read, and a
+    # read that brought nothing must not leave that mark behind - the next
+    # batch would be stamped before the fixes already kept, which the history
+    # reads as a clock stepping backwards and answers by clearing the track.
     since = rs.get("path_at") or (at - 1.0)
-    span = max(at - since, 0.0)
+    rs["path_at"] = at
     history = get_position_history(hass)
     thing = robot_thing(vac)
-    drawn, total = 0, max(1, sum(1 for item in fresh if item is not None))
-    for item in fresh:
-        if item is None:
+    if fresh:
+        # A busy robot draws thousands of points per task; the ring is shared
+        # with every other thing's trail, so keep the shape and drop the rest.
+        # Sampling evenly keeps the corners (a stride of 2 halves the zigzag's
+        # points without straightening it). The breaks are kept whatever the
+        # stride.
+        real = sum(1 for item in fresh if item is not None)
+        stride = max(1, real // 400)
+        thinned, seen = [], 0
+        for item in fresh:
+            if item is None:
+                thinned.append(None)
+                continue
+            if seen % stride == 0:
+                thinned.append(item)
+            seen += 1
+        fresh = thinned
+        # A fix published since that read (this cycle's placement, a docked
+        # one, a restore) is where the trail has to start, or appending would
+        # step back through it.
+        anchor = history.last_ts(thing)
+        if anchor is not None and anchor > since:
+            since = anchor
+        span = max(at - since, 0.0)
+        if restarted:
+            # A new task is not a continuation: without this the line joins the
+            # previous task's last point to the new one's first, which trail_d
+            # (rebuilt from the whole path) correctly does not draw.
             history.mark_gap(thing)
-            continue
-        map_x, map_y = item
-        x, y = robots_mod.apply(transform, (map_x, map_y))
-        drawn += 1
-        try:
-            history.record_path(thing, since + span * drawn / total,
-                                x / scale, y / scale, floor, scale)
-        except Exception as e:  # noqa: BLE001 - the trail must never break placing
-            _LOGGER.debug("Robot %s: trail point not recorded: %s", vac, e)
-            return
-    rs["path_n"], rs["path_at"] = len(path), at
+        drawn, total = 0, max(1, sum(1 for item in fresh if item is not None))
+        for item in fresh:
+            if item is None:
+                history.mark_gap(thing)
+                continue
+            map_x, map_y = item
+            x, y = robots_mod.apply(transform, (map_x, map_y))
+            drawn += 1
+            try:
+                history.record_path(thing, since + span * drawn / total,
+                                    x / scale, y / scale, floor, scale)
+            except Exception as e:  # noqa: BLE001 - the trail must never break placing
+                _LOGGER.debug("Robot %s: trail point not recorded: %s", vac, e)
+                return
+        rs["path_n"] = len(path)
+    elif rs.get("trail_frame") == frame:
+        return                              # nothing new, and nothing moved
     # The dashboard's floorplan (ha-floorplan) can only draw a CSS <path>, so
     # the whole trail goes out as path data in metres and the card applies the
     # metres -> SVG matrix itself. A break starts a new subpath: two passes are
-    # never joined by a straight line.
+    # never joined by a straight line. Rebuilt when the path grows AND when the
+    # frame changed: a realignment moves every point, so an unchanged path is
+    # still drawn in the wrong place by the old string.
     parts, started = [], False
     for item in path:
         if item is None:
@@ -5380,7 +5442,7 @@ def _record_robot_path(hass, vac, path, at):
         x, y = robots_mod.apply(transform, item)
         parts.append(("M" if not started else "L") + f" {x / scale:.2f} {y / scale:.2f}")
         started = True
-    rs["trail_d"] = " ".join(parts)
+    rs["trail_d"], rs["trail_frame"] = " ".join(parts), frame
 
 
 async def _robot_poll(hass, vac):
@@ -5399,7 +5461,7 @@ async def _robot_poll(hass, vac):
             # The same map carries the path drawn since the task began: draw it
             # too, so the plan shows the robot's real trail and not only the
             # spot it was asked about.
-            _record_robot_path(hass, vac, _robot_map_path(hass, rs["map"]), rs["at"])
+            _record_robot_path(hass, vac, _robot_map_path(hass, vac, rs["map"]), rs["at"])
 
             # Published now, not on the next timer pass: a short position_timeout could have expired it by then.
             layout = get_layout(hass)

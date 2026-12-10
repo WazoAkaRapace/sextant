@@ -576,3 +576,14 @@ def test_a_drawn_path_survives_the_flush():
     h = hist()
     h.record_path(ENT, 1000, 1.0, 2.0, FLOOR, SCALE)
     assert len(h._pending) == 1
+
+
+def test_last_ts_is_the_newest_kept_point():
+    # The trail asks for it so a fix kept after its read watermark is where the
+    # next batch starts, instead of appending behind it.
+    h = hist()
+    assert h.last_ts(ENT) is None
+    h.record_path(ENT, 1000, 1.0, 2.0, FLOOR, SCALE)
+    h.record_path(ENT, 1005, 1.1, 2.0, FLOOR, SCALE)
+    assert h.last_ts(ENT) == 1005
+    assert h.last_ts("nobody") is None
