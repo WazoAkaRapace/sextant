@@ -5309,21 +5309,26 @@ def _robot_map_path(hass, vac, at_xy):
             coordinators = (runtime.values() if hasattr(runtime, "values")
                             else list(getattr(runtime, "_coordinators", {}).values()))
             for coordinator in coordinators:
+                # Once the entity names its robot, its map is the only one
+                # this read can have come from: another robot's trail is not a
+                # fallback, it is the wrong trail (and a map that has not drawn
+                # anything yet simply means there is no trail to show).
+                if duid is not None and getattr(coordinator, "duid", None) != duid:
+                    continue
                 map_data = getattr(getattr(getattr(coordinator, "properties_api", None), "map_content", None), "map_data", None)
                 trail = getattr(map_data, "path", None)
                 robot = getattr(map_data, "vacuum_position", None)
                 if trail is None or robot is None:
                     continue
-                # This vacuum's own map always wins; the distance only breaks
-                # ties between robots nothing could name, and guards a stale read.
-                own = 0 if duid is not None and getattr(coordinator, "duid", None) == duid else 1
-                score = (own, abs(robot.x - at_xy[0]) + abs(robot.y - at_xy[1]))
-                if best is None or score < best[0]:
-                    best = (score, trail)
+                # With the map named above, the distance only guards a stale
+                # read; it is the whole match when nothing could be named.
+                distance = abs(robot.x - at_xy[0]) + abs(robot.y - at_xy[1])
+                if best is None or distance < best[0]:
+                    best = (distance, trail)
     except Exception as e:  # noqa: BLE001 - a trail is optional; placing is not
         _LOGGER.debug("Robot trail not read: %s", e)
         return None
-    if best is None or best[0][1] > 5000:   # another robot's map, or a stale one
+    if best is None or best[0] > 5000:      # another robot's map, or a stale one
         return None
     points = []
     for subpath in getattr(best[1], "path", None) or []:
@@ -5369,7 +5374,16 @@ def _record_robot_path(hass, vac, path, at):
         return
     frame = _trail_frame(transform, floor, scale)
     start = rs.get("path_n", 0)
-    restarted = len(path) < start          # a new task: the map started a fresh path
+    # A new task is not only a shorter path: a robot that starts another clean
+    # and has already drawn as much as the old one by the next read looks like
+    # a continuation by length alone, while the task began somewhere else. What
+    # a task keeps is where it starts, so compare the head as well.
+    head = tuple(item for item in path[:3] if item is not None)
+    drawn_head = tuple(rs.get("path_head") or ())
+    # Compare what both know: a task that has not drawn three points yet still
+    # agrees on the one it did draw.
+    overlap = min(len(head), len(drawn_head))
+    restarted = len(path) < start or bool(start and overlap and head[:overlap] != drawn_head[:overlap])
     if restarted:
         start = 0
     fresh = path[start:]
@@ -5378,11 +5392,12 @@ def _record_robot_path(hass, vac, path, at):
     # read that brought nothing must not leave that mark behind - the next
     # batch would be stamped before the fixes already kept, which the history
     # reads as a clock stepping backwards and answers by clearing the track.
+    first_read = rs.get("path_at") is None
     since = rs.get("path_at") or (at - 1.0)
-    rs["path_at"] = at
+    rs["path_at"], rs["path_head"] = at, head
     history = get_position_history(hass)
     thing = robot_thing(vac)
-    if fresh:
+    if fresh and not first_read:
         # A busy robot draws thousands of points per task; the ring is shared
         # with every other thing's trail, so keep the shape and drop the rest.
         # Sampling evenly keeps the corners (a stride of 2 halves the zigzag's
@@ -5405,7 +5420,13 @@ def _record_robot_path(hass, vac, path, at):
         anchor = history.last_ts(thing)
         if anchor is not None and anchor > since:
             since = anchor
-        span = max(at - since, 0.0)
+        # The batch stops one min_interval short of this read. _publish_robot
+        # records the placement at `at` WITH its room and spot, and the history
+        # only keeps that fix if some time has passed since the last point:
+        # ending the trail at `at` itself had every labelled fix rejected, so a
+        # cleaning robot's history carried no room at all.
+        end = max(since, at - float(history.cfg.get("min_interval") or 0.0))
+        span = max(end - since, 0.0)
         if restarted:
             # A new task is not a continuation: without this the line joins the
             # previous task's last point to the new one's first, which trail_d
@@ -5426,7 +5447,13 @@ def _record_robot_path(hass, vac, path, at):
                 _LOGGER.debug("Robot %s: trail point not recorded: %s", vac, e)
                 return
         rs["path_n"] = len(path)
-    elif rs.get("trail_frame") == frame:
+    elif fresh:
+        # The first read after a start (an HA restart, a reload of this file):
+        # the restored history already holds this task, so take the length as a
+        # baseline and draw from the next read on. Recording it again replays
+        # the whole clean inside the second before this read.
+        rs["path_n"] = len(path)
+    elif not restarted and rs.get("trail_frame") == frame:
         return                              # nothing new, and nothing moved
     # The dashboard's floorplan (ha-floorplan) can only draw a CSS <path>, so
     # the whole trail goes out as path data in metres and the card applies the
@@ -5460,8 +5487,12 @@ async def _robot_poll(hass, vac):
             rs["reads_ok"] = rs.get("reads_ok", 0) + 1
             # The same map carries the path drawn since the task began: draw it
             # too, so the plan shows the robot's real trail and not only the
-            # spot it was asked about.
-            _record_robot_path(hass, vac, _robot_map_path(hass, vac, rs["map"]), rs["at"])
+            # spot it was asked about. Its own errors stay here - an unexpected
+            # map shape must not cost this good position fix its placement.
+            try:
+                _record_robot_path(hass, vac, _robot_map_path(hass, vac, rs["map"]), rs["at"])
+            except Exception as e:  # noqa: BLE001 - the trail is optional; placing is not
+                _LOGGER.debug("Robot %s: trail not drawn: %s", vac, e)
 
             # Published now, not on the next timer pass: a short position_timeout could have expired it by then.
             layout = get_layout(hass)
